@@ -1,0 +1,109 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum copy_status {
+  available
+  borrowed
+  discarded
+}
+
+enum reader_status {
+  active
+  blocked
+}
+
+model author {
+  author_id         Int           @id @default(autoincrement())
+  author_first_name String
+  author_last_name  String
+  country           String?
+  book_author       book_author[]
+}
+
+model book {
+  book_id             Int           @id @default(autoincrement())
+  title               String
+  isbn                String        @unique
+  year_of_publication Int?
+  deleted_at          DateTime?
+  book_author         book_author[]
+  copy                copy[]
+  review              review[]
+
+  @@index([title])
+}
+
+model book_author {
+  book_id   Int
+  author_id Int
+  author    author @relation(fields: [author_id], references: [author_id], onDelete: Cascade, onUpdate: NoAction)
+  book      book   @relation(fields: [book_id], references: [book_id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([book_id, author_id])
+}
+
+model copy {
+  copy_id   Int         @id @default(autoincrement())
+  book_id   Int
+  condition String?
+  status    copy_status @default(available)
+  version   Int         @default(1)
+  borrowing borrowing[]
+  book      book        @relation(fields: [book_id], references: [book_id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([book_id])
+}
+
+model reader {
+  reader_id         Int           @id @default(autoincrement())
+  reader_last_name  String
+  reader_first_name String
+  phone_number      String?
+  email             String?       @unique
+  registration_date DateTime      @default(dbgenerated("CURRENT_DATE")) @db.Date
+  status            reader_status @default(active)
+  version           Int           @default(1)
+  deleted_at        DateTime?
+  borrowing         borrowing[]
+  review            review[]
+}
+
+model borrowing {
+  borrowing_id Int       @id @default(autoincrement())
+  copy_id      Int
+  reader_id    Int
+  borrow_date  DateTime  @default(dbgenerated("CURRENT_DATE")) @db.Date
+  due_date     DateTime  @db.Date
+  return_date  DateTime? @db.Date
+  copy         copy      @relation(fields: [copy_id], references: [copy_id], onDelete: NoAction, onUpdate: NoAction)
+  reader       reader    @relation(fields: [reader_id], references: [reader_id], onDelete: NoAction, onUpdate: NoAction)
+  fine         fine?
+
+  @@index([borrow_date])
+}
+
+model fine {
+  fine_id      Int       @id @default(autoincrement())
+  borrowing_id Int       @unique
+  amount       Decimal   @default(0.00) @db.Decimal(8, 2)
+  is_paid      Boolean   @default(false)
+  issued_at    DateTime  @default(now())
+  borrowing    borrowing @relation(fields: [borrowing_id], references: [borrowing_id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+model review {
+  review_id      Int     @id @default(autoincrement())
+  rating         Int
+  comment        String?
+  is_recommended Boolean @default(true)
+  book_id        Int
+  reader_id      Int
+  book           book    @relation(fields: [book_id], references: [book_id], onDelete: Cascade, onUpdate: NoAction)
+  reader         reader  @relation(fields: [reader_id], references: [reader_id], onDelete: Cascade, onUpdate: NoAction)
+}
