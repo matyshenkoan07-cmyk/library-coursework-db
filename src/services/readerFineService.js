@@ -8,12 +8,10 @@ const PHONE_REGEX = /^\+?[0-9]{10,15}$/;
  * та автоматичним ROLLBACK транзакції у разі дубліката.
  */
 async function registerReader(prisma, { firstName, lastName, email, phone }) {
-  // 1. Валідація обов'язкових полів
   if (!firstName || !lastName) {
     throw new Error("Ім'я та прізвище читача є обов'язковими.");
   }
 
-  // 2. Валідація формату email та телефону до звернення до БД
   if (email && !EMAIL_REGEX.test(email)) {
     throw new Error('Некоректний формат електронної пошти.');
   }
@@ -23,9 +21,6 @@ async function registerReader(prisma, { firstName, lastName, email, phone }) {
   }
 
   try {
-    // 3. Виконання всередині інтерактивної транзакції:
-    // якщо всередині виникне помилка (наприклад, дублікат email),
-    // PostgreSQL автоматично виконає ROLLBACK.
     const newReader = await prisma.$transaction(async (tx) => {
       if (phone) {
         const existingPhone = await tx.reader.findFirst({
@@ -48,7 +43,6 @@ async function registerReader(prisma, { firstName, lastName, email, phone }) {
 
     return newReader;
   } catch (error) {
-    // P2002 — стандартний код помилки Prisma при порушенні UNIQUE-обмеження в PostgreSQL
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
       throw new Error('ROLLBACK: Читач із таким email вже існує в базі даних.');
     }
@@ -56,6 +50,85 @@ async function registerReader(prisma, { firstName, lastName, email, phone }) {
   }
 }
 
+/**
+ * Сценарій 2 (Update): Оплата штрафу в транзакції + розблокування читача
+ * із перевіркою оптимістичного блокування (version).
+ */
+async function payFineAndUnlockReader(prisma, { fineId, readerId, expectedVersion }) {
+  if (!fineId || !readerId || typeof expectedVersion !== 'number') {
+    throw new Error('Необхідно передати fineId, readerId та числове значення expectedVersion.');
+  }
+
+  return await prisma.$transaction(async (tx) => {
+    // 1. Знаходимо штраф разом із пов'язаною видачею
+    const fineRecord = await tx.fine.findUnique({
+      where: { fine_id: fineId },
+      include: { borrowing: true },
+    });
+
+    if (!fineRecord) {
+      throw new Error(`Штраф з ID ${fineId} не знайдено.`);
+    }
+
+    if (fineRecord.borrowing.reader_id !== readerId) {
+      throw new Error('Цей штраф належить іншому читачу.');
+    }
+
+    if (fineRecord.is_paid) {
+      throw new Error('Цей штраф уже було оплачено раніше.');
+    }
+
+    // 2. Позначаємо штраф як оплачений
+    const updatedFine = await tx.fine.update({
+      where: { fine_id: fineId },
+      data: { is_paid: true },
+    });
+
+    // 3. Перевіряємо, чи не залишилося у читача інших неоплачених штрафів
+    const remainingUnpaidFines = await tx.fine.count({
+      where: {
+        is_paid: false,
+        borrowing: {
+          reader_id: readerId,
+        },
+      },
+    });
+
+    const nextStatus = remainingUnpaidFines === 0 ? 'active' : 'blocked';
+
+    // 4. Оновлюємо читача з перевіркою версії (Optimistic Locking)
+    const updateResult = await tx.reader.updateMany({
+      where: {
+        reader_id: readerId,
+        version: expectedVersion,
+        deleted_at: null,
+      },
+      data: {
+        status: nextStatus,
+        version: { increment: 1 },
+      },
+    });
+
+    // Якщо версія не збіглася — скасовуємо всю транзакцію (включно з оплатою штрафу)
+    if (updateResult.count === 0) {
+      throw new Error(
+        'ROLLBACK (Optimistic Lock): Дані читача вже були змінені іншою транзакцією.'
+      );
+    }
+
+    const updatedReader = await tx.reader.findUnique({
+      where: { reader_id: readerId },
+    });
+
+    return {
+      fine: updatedFine,
+      reader: updatedReader,
+      remainingUnpaidFines,
+    };
+  });
+}
+
 module.exports = {
   registerReader,
+  payFineAndUnlockReader,
 };
