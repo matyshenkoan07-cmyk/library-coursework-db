@@ -266,10 +266,59 @@ async function getReaderWithFines(prisma, readerId) {
   };
 }
 
+/**
+ * Сценарій 5 (Аналітика): Рейтинг дисципліни читачів
+ * (CTE + агрегації COUNT, SUM + сегментація CASE).
+ */
+async function getReadersDisciplineRanking(prisma) {
+  const ranking = await prisma.$queryRaw`
+    WITH reader_stats AS (
+      SELECT
+        r.reader_id,
+        r.reader_first_name || ' ' || r.reader_last_name AS full_name,
+        r.email,
+        r.status,
+        COUNT(DISTINCT b.borrowing_id)::int AS total_borrowings,
+        COUNT(DISTINCT f.fine_id)::int AS fines_count,
+        COUNT(DISTINCT CASE WHEN f.is_paid = false THEN f.fine_id END)::int AS unpaid_fines_count,
+        COALESCE(SUM(f.amount), 0)::float AS total_fines_amount
+      FROM reader r
+      LEFT JOIN borrowing b ON r.reader_id = b.reader_id
+      LEFT JOIN fine f ON b.borrowing_id = f.borrowing_id
+      WHERE r.deleted_at IS NULL
+      GROUP BY r.reader_id, r.reader_first_name, r.reader_last_name, r.email, r.status
+    )
+    SELECT
+      reader_id,
+      full_name,
+      email,
+      status,
+      total_borrowings,
+      fines_count,
+      unpaid_fines_count,
+      total_fines_amount,
+      CASE
+        WHEN unpaid_fines_count > 0 THEN 'Порушник (є несплачені штрафи)'
+        WHEN fines_count > 0 THEN 'Задовільно (штрафи погашені)'
+        WHEN total_borrowings > 0 THEN 'Зразковий читач'
+        ELSE 'Новачок (без видач)'
+      END AS discipline_segment
+    FROM reader_stats
+    ORDER BY
+      unpaid_fines_count ASC,
+      total_fines_amount ASC,
+      total_borrowings DESC,
+      reader_id ASC;
+  `;
+
+  return ranking;
+}
+
 module.exports = {
   registerReader,
   payFineAndUnlockReader,
   softDeleteReader,
   getActiveReaders,
   getReaderWithFines,
+  getReadersDisciplineRanking,
 };

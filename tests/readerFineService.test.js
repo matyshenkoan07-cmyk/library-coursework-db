@@ -5,11 +5,12 @@ const {
   softDeleteReader,
   getActiveReaders,
   getReaderWithFines,
+  getReadersDisciplineRanking,
 } = require('../src/services/readerFineService');
 
 const prisma = new PrismaClient();
 
-describe('Reader & Fine Service (Сценарії 1–4)', () => {
+describe('Reader & Fine Service (Сценарії 1–5)', () => {
   beforeAll(async () => {
     await prisma.fine.deleteMany();
     await prisma.borrowing.deleteMany();
@@ -153,5 +154,69 @@ describe('Reader & Fine Service (Сценарії 1–4)', () => {
 
     expect(recreated.reader_id).not.toBe(tempReader.reader_id);
     expect(recreated.deleted_at).toBeNull();
+  });
+
+test('5. Аналітика: рейтинг дисципліни читачів (CTE + COUNT, SUM + CASE)', async () => {
+    const book = await prisma.book.findFirst();
+    const copy3 = await prisma.copy.create({ data: { book_id: book.book_id } });
+    const copy4 = await prisma.copy.create({ data: { book_id: book.book_id } });
+
+    // Читач без штрафів, але з поверненою книгою -> "Зразковий читач"
+    const exemplaryReader = await registerReader(prisma, {
+      firstName: 'Марія',
+      lastName: 'Бондаренко',
+      email: 'maria@kpi.ua',
+      phone: '+380631112233',
+    });
+
+    await prisma.borrowing.create({
+      data: {
+        copy_id: copy3.copy_id,
+        reader_id: exemplaryReader.reader_id,
+        borrow_date: new Date('2026-11-01'),
+        due_date: new Date('2026-11-15'),
+        return_date: new Date('2026-11-10'),
+      },
+    });
+
+    // Читач із несплаченим штрафом -> "Порушник (є несплачені штрафи)"
+    const violatorReader = await registerReader(prisma, {
+      firstName: 'Тарас',
+      lastName: 'Шевченко',
+      email: 'taras@kpi.ua',
+      phone: '+380931112233',
+    });
+
+    const lateBorrowing = await prisma.borrowing.create({
+      data: {
+        copy_id: copy4.copy_id,
+        reader_id: violatorReader.reader_id,
+        borrow_date: new Date('2026-11-01'),
+        due_date: new Date('2026-11-10'),
+        return_date: new Date('2026-11-20'),
+      },
+    });
+
+    await prisma.fine.create({
+      data: {
+        borrowing_id: lateBorrowing.borrowing_id,
+        amount: 200.0,
+        is_paid: false,
+      },
+    });
+
+    const ranking = await getReadersDisciplineRanking(prisma);
+
+    // Видалений у 4-му тесті "Іван Мельник" не має потрапити у рейтинг (deleted_at IS NULL)
+    expect(ranking).toHaveLength(4);
+
+    const byEmail = Object.fromEntries(ranking.map((r) => [r.email, r]));
+
+    expect(byEmail['maria@kpi.ua'].discipline_segment).toBe('Зразковий читач');
+    expect(byEmail['olena@kpi.ua'].discipline_segment).toBe('Задовільно (штрафи погашені)');
+    expect(byEmail['olena@kpi.ua'].total_fines_amount).toBe(120);
+    expect(byEmail['ivan@kpi.ua'].discipline_segment).toBe('Новачок (без видач)');
+    expect(byEmail['taras@kpi.ua'].discipline_segment).toBe('Порушник (є несплачені штрафи)');
+    expect(byEmail['taras@kpi.ua'].total_fines_amount).toBe(200);
   });
 });
