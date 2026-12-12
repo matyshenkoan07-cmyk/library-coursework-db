@@ -207,7 +207,8 @@ test('5. Аналітика: рейтинг дисципліни читачів 
 
     const ranking = await getReadersDisciplineRanking(prisma);
 
-    // Видалений у 4-му тесті "Іван Мельник" не має потрапити у рейтинг (deleted_at IS NULL)
+    // У рейтинг потрапляють 4 активні читачі: перший "Іван Мельник" видалений через Soft Delete,
+    // а в статистиці присутній перереєстрований "Іван Новий" із тим самим email (byEmail['ivan@kpi.ua'])
     expect(ranking).toHaveLength(4);
 
     const byEmail = Object.fromEntries(ranking.map((r) => [r.email, r]));
