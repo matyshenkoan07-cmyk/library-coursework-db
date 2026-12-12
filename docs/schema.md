@@ -36,8 +36,8 @@ erDiagram
         int reader_id PK
         string reader_last_name
         string reader_first_name
-        string phone_number "nullable"
-        string email UK "nullable"
+        string phone_number "UK (partial)"
+        string email "UK (partial)"
         date registration_date "default CURRENT_DATE"
         reader_status status "active | blocked"
         int version "default 1, Optimistic Lock"
@@ -89,5 +89,6 @@ erDiagram
   * `reader.status` (`active`, `blocked`) блокує читача за наявності прострочень або несплачених штрафів;
   * `fine.is_paid` та `fine.issued_at` фіксують факт і час погашення штрафу.
 * **Бізнес-правила та індекси в БД:**
-  * унікальний частковий індекс `unique_active_borrow` на `(reader_id, copy_id) WHERE return_date IS NULL` забороняє повторну видачу вже взятого примірника;
+  * унікальний частковий індекс `unique_active_borrow` на `(copy_id) WHERE return_date IS NULL` забороняє одночасну видачу одного примірника різним читачам;
+  * часткові унікальні індекси `reader_email_active_unique` та `reader_phone_active_unique` на `(email)` і `(phone_number) WHERE deleted_at IS NULL` забезпечують унікальність контактів лише серед активних читачів;
   * `CHECK`-обмеження перевіряють рік видання книги, коректність дат повернення, невід'ємну суму штрафу та діапазон оцінки у відгуку (`1..5`).
