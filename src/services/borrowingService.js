@@ -1,4 +1,5 @@
 const { BorrowingRepository } = require('../repositories/borrowingRepository');
+const { toDateOnly, calculateFineAmount } = require('../utils/dates');
 
 class BorrowingService {
   constructor(repository = new BorrowingRepository()) {
@@ -6,23 +7,25 @@ class BorrowingService {
   }
 
   calculateFineAmount(dueDate, returnDate, ratePerDay = 5.0) {
-    const due = new Date(dueDate);
-    const actual = new Date(returnDate);
-    if (actual <= due) return 0;
-    const diffDays = Math.ceil((actual - due) / (1000 * 60 * 60 * 24));
-    return diffDays * ratePerDay;
+    return calculateFineAmount(dueDate, returnDate, ratePerDay);
   }
 
   async issueBookToReader(readerId, copyId, dueDate) {
-    if (!readerId || !copyId || !dueDate) {
-      throw new Error('Необхідно вказати readerId, copyId та dueDate');
+    const [borrowing] = await this.issueBooksToReader(readerId, [copyId], dueDate);
+    return borrowing;
+  }
+
+  async issueBooksToReader(readerId, copyIds, dueDate) {
+    if (!readerId || !Array.isArray(copyIds) || copyIds.length === 0 || !dueDate) {
+      throw new Error('Необхідно вказати readerId, copyId(s) та dueDate');
     }
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    if (new Date(dueDate) < today) {
+    if (new Set(copyIds).size !== copyIds.length) {
+      throw new Error('Список примірників містить дублікати');
+    }
+    if (toDateOnly(dueDate) < toDateOnly()) {
       throw new Error('Дата повернення не може бути в минулому');
     }
-    return await this.repository.createBorrowing({ readerId, copyId, dueDate });
+    return await this.repository.createBorrowing({ readerId, copyIds, dueDate });
   }
 
   async processBookReturn(borrowingId, returnDate) {

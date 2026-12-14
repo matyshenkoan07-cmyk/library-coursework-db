@@ -1,10 +1,17 @@
 const { PrismaClient } = require('@prisma/client');
+const { toDateOnly, calculateFineAmount } = require('../utils/dates');
+
 const prisma = new PrismaClient();
+const MAX_ACTIVE_BORROWS = 5;
 
 class BorrowingRepository {
-  // 1. CREATE: Видача книги читачу в одній транзакції
-  async createBorrowing({ readerId, copyId, dueDate }) {
+  // 1. CREATE: видача однієї або кількох книг читачу в одній транзакції
+  async createBorrowing({ readerId, copyIds, dueDate }) {
+    const sortedIds = [...copyIds].sort((a, b) => a - b);
+
     return await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT reader_id FROM reader WHERE reader_id = ${readerId} FOR UPDATE`;
+
       const reader = await tx.reader.findFirst({
         where: { reader_id: readerId, deleted_at: null },
       });
@@ -18,61 +25,62 @@ class BorrowingRepository {
       const activeBorrowsCount = await tx.borrowing.count({
         where: { reader_id: readerId, return_date: null },
       });
-      if (activeBorrowsCount >= 5) {
-        throw new Error('Перевищено ліміт активних книг на одного читача (макс. 5)');
+      if (activeBorrowsCount + sortedIds.length > MAX_ACTIVE_BORROWS) {
+        throw new Error(`Перевищено ліміт активних книг на одного читача (макс. ${MAX_ACTIVE_BORROWS})`);
       }
 
-      const copy = await tx.copy.findFirst({
-        where: {
-          copy_id: copyId,
-          book: { deleted_at: null },
-        },
-      });
-      if (!copy || copy.status !== 'available') {
-        throw new Error('Примірник недоступний для видачі');
+      const created = [];
+      for (const copyId of sortedIds) {
+        const copy = await tx.copy.findFirst({
+          where: { copy_id: copyId, book: { deleted_at: null } },
+        });
+        if (!copy) {
+          throw new Error('Примірник недоступний для видачі');
+        }
+
+        const claimed = await tx.copy.updateMany({
+          where: { copy_id: copyId, status: 'available' },
+          data: { status: 'borrowed', version: { increment: 1 } },
+        });
+        if (claimed.count !== 1) {
+          throw new Error('Примірник недоступний для видачі');
+        }
+
+        created.push(
+          await tx.borrowing.create({
+            data: { reader_id: readerId, copy_id: copyId, due_date: new Date(dueDate) },
+            include: {
+              reader: true,
+              copy: { include: { book: true } },
+            },
+          })
+        );
       }
-
-      const borrowing = await tx.borrowing.create({
-        data: {
-          reader_id: readerId,
-          copy_id: copyId,
-          due_date: new Date(dueDate),
-        },
-        include: {
-          reader: true,
-          copy: { include: { book: true } },
-        },
-      });
-
-      await tx.copy.update({
-        where: { copy_id: copyId },
-        data: { status: 'borrowed' },
-      });
-
-      return borrowing;
+      return created;
     });
   }
 
   // 2. UPDATE: Повернення книги з песимістичним блокуванням (FOR UPDATE)
-  async returnBook(borrowingId, returnDate = new Date()) {
+  async returnBook(borrowingId, returnDate) {
+    const actualReturn = toDateOnly(returnDate);
+
     return await prisma.$transaction(async (tx) => {
-      const lockedRows = await tx.$queryRaw`
-        SELECT borrowing_id, copy_id, due_date, return_date
-        FROM borrowing
-        WHERE borrowing_id = ${borrowingId}
-        FOR UPDATE
+      await tx.$queryRaw`
+        SELECT borrowing_id FROM borrowing WHERE borrowing_id = ${borrowingId} FOR UPDATE
       `;
 
-      const borrowing = lockedRows[0];
+      const borrowing = await tx.borrowing.findUnique({
+        where: { borrowing_id: borrowingId },
+      });
       if (!borrowing) {
         throw new Error('Запис про видачу не знайдено');
       }
       if (borrowing.return_date !== null) {
         throw new Error('Ця книга вже була повернута раніше');
       }
-
-      const actualReturn = new Date(returnDate);
-      const due = new Date(borrowing.due_date);
+      if (actualReturn < borrowing.borrow_date) {
+        throw new Error('Дата повернення не може бути раніше дати видачі');
+      }
 
       const updatedBorrowing = await tx.borrowing.update({
         where: { borrowing_id: borrowingId },
@@ -81,18 +89,16 @@ class BorrowingRepository {
 
       await tx.copy.update({
         where: { copy_id: borrowing.copy_id },
-        data: { status: 'available' },
+        data: { status: 'available', version: { increment: 1 } },
       });
 
+      const amount = calculateFineAmount(borrowing.due_date, actualReturn);
       let fine = null;
-      if (actualReturn > due) {
-        const diffDays = Math.ceil((actualReturn - due) / (1000 * 60 * 60 * 24));
-        const amount = diffDays * 5.0;
-        fine = await tx.fine.create({
-          data: {
-            borrowing_id: borrowingId,
-            amount,
-          },
+      if (amount > 0) {
+        fine = await tx.fine.upsert({
+          where: { borrowing_id: borrowingId },
+          create: { borrowing_id: borrowingId, amount },
+          update: { amount },
         });
       }
 
@@ -103,11 +109,14 @@ class BorrowingRepository {
   // 3. DELETE (Hard Delete): Фізичне видалення помилково оформленої видачі
   async deleteErroneousBorrowing(borrowingId) {
     return await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT borrowing_id FROM borrowing WHERE borrowing_id = ${borrowingId} FOR UPDATE
+      `;
+
       const borrowing = await tx.borrowing.findUnique({
         where: { borrowing_id: borrowingId },
         include: { fine: true },
       });
-
       if (!borrowing) {
         throw new Error('Видачу не знайдено');
       }
@@ -124,7 +133,7 @@ class BorrowingRepository {
 
       await tx.copy.update({
         where: { copy_id: borrowing.copy_id },
-        data: { status: 'available' },
+        data: { status: 'available', version: { increment: 1 } },
       });
 
       return { deletedId: borrowingId };
@@ -146,7 +155,7 @@ class BorrowingRepository {
           },
         },
       },
-      orderBy: { due_date: 'asc' },
+      orderBy: [{ due_date: 'asc' }, { borrowing_id: 'asc' }],
       skip,
       take: limit,
     });
@@ -162,26 +171,27 @@ class BorrowingRepository {
         },
         fine: true,
       },
-      orderBy: { borrow_date: 'desc' },
+      orderBy: [{ borrow_date: 'desc' }, { borrowing_id: 'desc' }],
     });
   }
 
-  // 5. АНАЛІТИКА: Щомісячна статистика видач та штрафів (4 таблиці, DATE_TRUNC, GROUP BY, HAVING)
+  // 5. АНАЛІТИКА: Щомісячна статистика видач (4 таблиці, DATE_TRUNC, GROUP BY, HAVING)
   async getMonthlyBorrowingReport(minBorrows = 1) {
     return await prisma.$queryRaw`
-      SELECT 
-        DATE_TRUNC('month', br.borrow_date) AS borrow_month,
-        COUNT(DISTINCT br.borrowing_id)::int AS total_borrowings,
-        COUNT(DISTINCT br.reader_id)::int AS unique_readers,
-        COALESCE(SUM(f.amount), 0.00)::float AS total_fines_amount,
-        ROUND(AVG(COALESCE(br.return_date, CURRENT_DATE) - br.borrow_date), 1)::float AS avg_hold_days
+      SELECT
+        DATE_TRUNC('month', br.borrow_date)::date             AS borrow_month,
+        COUNT(*)::int                                         AS total_borrowings,
+        COUNT(DISTINCT br.reader_id)::int                     AS unique_readers,
+        COUNT(DISTINCT b.book_id)::int                        AS distinct_books,
+        COALESCE(SUM(f.amount), 0.00)::float                  AS total_fines_amount,
+        ROUND(AVG(br.return_date - br.borrow_date), 1)::float AS avg_hold_days
       FROM borrowing br
       JOIN "copy" c ON br.copy_id = c.copy_id
       JOIN book b ON c.book_id = b.book_id
       LEFT JOIN fine f ON br.borrowing_id = f.borrowing_id
       GROUP BY DATE_TRUNC('month', br.borrow_date)
-      HAVING COUNT(DISTINCT br.borrowing_id) >= ${minBorrows}
-      ORDER BY borrow_month DESC;
+      HAVING COUNT(*) >= ${minBorrows}
+      ORDER BY borrow_month DESC
     `;
   }
 }
