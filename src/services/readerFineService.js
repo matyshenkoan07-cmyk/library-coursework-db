@@ -4,10 +4,11 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^\+?[0-9]{10,15}$/;
 
 /**
- * Сценарій 1 (Create): Реєстрація читача з валідацією email/телефону
- * та автоматичним ROLLBACK транзакції у разі дубліката серед активних профілів.
+ * Сценарій 1 (Create): Реєстрація читача та оформлення першої видачі книги
+ * в одній транзакції (reader + borrowing + оновлення copy.status) із поверненням
+ * повної сутності з пов'язаними даними та автоматичним ROLLBACK при помилках.
  */
-async function registerReader(prisma, { firstName, lastName, email, phone }) {
+async function registerReader(prisma, { firstName, lastName, email, phone, copyId, dueDate }) {
   if (!firstName || !lastName) {
     throw new Error("Ім'я та прізвище читача є обов'язковими.");
   }
@@ -43,12 +44,81 @@ async function registerReader(prisma, { firstName, lastName, email, phone }) {
         }
       }
 
-      return await tx.reader.create({
+      const createdReader = await tx.reader.create({
         data: {
           reader_first_name: firstName.trim(),
           reader_last_name: lastName.trim(),
           email: normalizedEmail,
           phone_number: normalizedPhone,
+        },
+      });
+
+      if (copyId !== undefined && copyId !== null) {
+        const copyRecord = await tx.copy.findUnique({
+          where: { copy_id: copyId },
+          include: { book: true },
+        });
+
+        if (!copyRecord || copyRecord.book.deleted_at !== null) {
+          throw new Error(`ROLLBACK: Примірник книги з ID ${copyId} не знайдено або книгу списано.`);
+        }
+
+        if (copyRecord.status !== 'available') {
+          throw new Error(
+            `ROLLBACK: Примірник з ID ${copyId} недоступний для видачі (статус: ${copyRecord.status}).`
+          );
+        }
+
+        const copyUpdate = await tx.copy.updateMany({
+          where: {
+            copy_id: copyId,
+            status: 'available',
+            version: copyRecord.version,
+          },
+          data: {
+            status: 'borrowed',
+            version: { increment: 1 },
+          },
+        });
+
+        if (copyUpdate.count === 0) {
+          throw new Error('ROLLBACK: Примірник був щойно зайнятий іншою транзакцією.');
+        }
+
+        const borrowDate = new Date();
+        borrowDate.setHours(0, 0, 0, 0);
+
+        const resolvedDueDate = dueDate
+          ? new Date(dueDate)
+          : new Date(borrowDate.getTime() + 14 * 24 * 60 * 60 * 1000);
+        resolvedDueDate.setHours(0, 0, 0, 0);
+
+        if (Number.isNaN(resolvedDueDate.getTime()) || resolvedDueDate < borrowDate) {
+          throw new Error(
+            'ROLLBACK: Некоректна дата повернення (dueDate має бути не раніше дати видачі).'
+          );
+        }
+
+        await tx.borrowing.create({
+          data: {
+            copy_id: copyId,
+            reader_id: createdReader.reader_id,
+            borrow_date: borrowDate,
+            due_date: resolvedDueDate,
+          },
+        });
+      }
+
+      return await tx.reader.findUnique({
+        where: { reader_id: createdReader.reader_id },
+        include: {
+          borrowing: {
+            include: {
+              copy: {
+                include: { book: true },
+              },
+            },
+          },
         },
       });
     });

@@ -10,7 +10,7 @@ const {
 
 const prisma = new PrismaClient();
 
-describe('Reader & Fine Service (Сценарії 1–5)', () => {
+describe('Reader & Fine Service (Сценарії 1–5 + обробка помилок)', () => {
   beforeAll(async () => {
     await prisma.fine.deleteMany();
     await prisma.borrowing.deleteMany();
@@ -26,18 +26,48 @@ describe('Reader & Fine Service (Сценарії 1–5)', () => {
     await prisma.$disconnect();
   });
 
-  test('1. Create: реєструє читача та робить ROLLBACK при дублікаті email', async () => {
+  test('1. Create: реєструє читача з першою видачею (reader + borrowing + copy) та робить ROLLBACK при помилках', async () => {
+    const initialBook = await prisma.book.create({
+      data: { title: 'Кобзар', isbn: '978-966-01-0001-5', year_of_publication: 2020 },
+    });
+    const initialCopy = await prisma.copy.create({
+      data: { book_id: initialBook.book_id, status: 'available' },
+    });
+
     const reader = await registerReader(prisma, {
       firstName: 'Олена',
       lastName: 'Коваленко',
       email: 'olena@kpi.ua',
       phone: '+380671234567',
+      copyId: initialCopy.copy_id,
     });
 
     expect(reader.reader_id).toBeDefined();
     expect(reader.status).toBe('active');
     expect(reader.version).toBe(1);
+    expect(reader.borrowing).toHaveLength(1);
+    expect(reader.borrowing[0].copy_id).toBe(initialCopy.copy_id);
+    expect(reader.borrowing[0].copy.book.title).toBe('Кобзар');
 
+    const updatedCopy = await prisma.copy.findUnique({ where: { copy_id: initialCopy.copy_id } });
+    expect(updatedCopy.status).toBe('borrowed');
+    expect(updatedCopy.version).toBe(2);
+
+    // Спроба зареєструвати читача на вже зайнятий примірник -> повний ROLLBACK
+    await expect(
+      registerReader(prisma, {
+        firstName: 'Андрій',
+        lastName: 'Савченко',
+        email: 'andrii@kpi.ua',
+        phone: '+380679998877',
+        copyId: initialCopy.copy_id,
+      })
+    ).rejects.toThrow('ROLLBACK');
+
+    const rolledBackReader = await prisma.reader.findFirst({ where: { email: 'andrii@kpi.ua' } });
+    expect(rolledBackReader).toBeNull();
+
+    // Дублікат email -> повний ROLLBACK
     await expect(
       registerReader(prisma, {
         firstName: 'Дублікат',
@@ -156,12 +186,11 @@ describe('Reader & Fine Service (Сценарії 1–5)', () => {
     expect(recreated.deleted_at).toBeNull();
   });
 
-test('5. Аналітика: рейтинг дисципліни читачів (CTE + COUNT, SUM + CASE)', async () => {
+  test('5. Аналітика: рейтинг дисципліни читачів (CTE + COUNT, SUM + CASE)', async () => {
     const book = await prisma.book.findFirst();
     const copy3 = await prisma.copy.create({ data: { book_id: book.book_id } });
     const copy4 = await prisma.copy.create({ data: { book_id: book.book_id } });
 
-    // Читач без штрафів, але з поверненою книгою -> "Зразковий читач"
     const exemplaryReader = await registerReader(prisma, {
       firstName: 'Марія',
       lastName: 'Бондаренко',
@@ -179,7 +208,6 @@ test('5. Аналітика: рейтинг дисципліни читачів 
       },
     });
 
-    // Читач із несплаченим штрафом -> "Порушник (є несплачені штрафи)"
     const violatorReader = await registerReader(prisma, {
       firstName: 'Тарас',
       lastName: 'Шевченко',
@@ -219,5 +247,37 @@ test('5. Аналітика: рейтинг дисципліни читачів 
     expect(byEmail['ivan@kpi.ua'].discipline_segment).toBe('Новачок (без видач)');
     expect(byEmail['taras@kpi.ua'].discipline_segment).toBe('Порушник (є несплачені штрафи)');
     expect(byEmail['taras@kpi.ua'].total_fines_amount).toBe(200);
+  });
+
+  test('6. Валідація та помилки: невалідний email/телефон і заборона видалення читача з неповерненою книгою чи штрафом', async () => {
+    await expect(
+      registerReader(prisma, {
+        firstName: 'Тест',
+        lastName: 'Помилка',
+        email: 'invalid-email-format',
+        phone: '+380671110000',
+      })
+    ).rejects.toThrow('Некоректний формат електронної пошти');
+
+    await expect(
+      registerReader(prisma, {
+        firstName: 'Тест',
+        lastName: 'Помилка',
+        email: 'valid@kpi.ua',
+        phone: '123',
+      })
+    ).rejects.toThrow('Некоректний формат номера телефону');
+
+    // Читач із неповерненою книгою (Олена має активну видачу "Кобзар" із Тесту 1)
+    const olena = await prisma.reader.findFirst({ where: { email: 'olena@kpi.ua', deleted_at: null } });
+    await expect(softDeleteReader(prisma, olena.reader_id)).rejects.toThrow(
+      'у нього є неповернуті книги'
+    );
+
+    // Читач із неоплаченим штрафом (Тарас із Тесту 5)
+    const taras = await prisma.reader.findFirst({ where: { email: 'taras@kpi.ua', deleted_at: null } });
+    await expect(softDeleteReader(prisma, taras.reader_id)).rejects.toThrow(
+      'у нього є неоплачені штрафи'
+    );
   });
 });
