@@ -123,6 +123,7 @@ erDiagram
 - Первинний індекс `book_pkey` на `book_id`.
 - Унікальний індекс `book_isbn_key` на `isbn` (для швидкого пошуку та перевірки дублікатів видань).
 - B-tree індекс на `title` (для прискорення пошуку та сортування книг за назвою).
+- GIN-індекс `book_title_trgm_idx` (pg_trgm) на `title`.
 
 **Зв'язки:**
 - Багато-до-багатьох із `author` через `book_author`.
@@ -144,6 +145,7 @@ erDiagram
 
 **Індекси:**
 - Складений первинний індекс `book_author_pkey` на `(book_id, author_id)` (запобігає повторному прив'язуванню того самого автора до однієї книги).
+- B-tree індекс `book_author_author_id_idx` на `author_id`.
 
 **Зв'язки:**
 - Багато-до-одного з `book` (`book_id`).
@@ -271,6 +273,7 @@ erDiagram
 
 **Індекси:**
 - Первинний індекс `review_pkey` на `review_id`.
+- B-tree індекс `review_book_id_idx` на `book_id`.
 
 **Зв'язки:**
 - Багато-до-одного з `book` (`book_id`).
