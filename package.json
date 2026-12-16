@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node src/index.js",
     "test": "jest --runInBand",
+    "test:coverage": "jest --runInBand --coverage",
     "migrate": "prisma migrate dev"
   },
   "dependencies": {
