@@ -46,6 +46,7 @@ model book_author {
   book      book   @relation(fields: [book_id], references: [book_id], onDelete: Cascade, onUpdate: NoAction)
 
   @@id([book_id, author_id])
+  @@index([author_id])
 }
 
 model copy {
@@ -106,4 +107,6 @@ model review {
   reader_id      Int
   book           book    @relation(fields: [book_id], references: [book_id], onDelete: Cascade, onUpdate: NoAction)
   reader         reader  @relation(fields: [reader_id], references: [reader_id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([book_id])
 }
