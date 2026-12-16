@@ -108,6 +108,60 @@ ORDER BY
 
 ---
 
-### Запит 3: (Каріна)
+### Запит 3: Топ-3 найпопулярніші книги за кількістю видач у кожній країні автора (Каріна)
 
-_Бізнес-питання → SQL-код → пояснення → таблиця з прикладом виводу._
+**Бізнес-питання:**
+Які книги найчастіше беруть читачі в розрізі країн походження авторів? Для кожної країни потрібно побачити три книги з найбільшою кількістю видач.
+
+**SQL-запит:**
+
+```sql
+WITH country_loans AS (
+    -- DISTINCT: співавтори з однієї країни не дублюють одну й ту саму видачу
+    SELECT DISTINCT a.country, b.book_id, br.borrowing_id
+    FROM borrowing br
+    JOIN "copy" c       ON c.copy_id = br.copy_id
+    JOIN book b         ON b.book_id = c.book_id
+    JOIN book_author ba ON ba.book_id = b.book_id
+    JOIN author a       ON a.author_id = ba.author_id
+    WHERE a.country IS NOT NULL
+),
+book_counts AS (
+    SELECT country, book_id, COUNT(*)::int AS borrow_count
+    FROM country_loans
+    GROUP BY country, book_id
+),
+ranked AS (
+    SELECT
+        bc.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY bc.country
+            ORDER BY bc.borrow_count DESC, bc.book_id ASC
+        ) AS rank
+    FROM book_counts bc
+)
+SELECT r.country, r.rank::int AS rank, b.book_id, b.title, b.isbn, r.borrow_count
+FROM ranked r
+JOIN book b ON b.book_id = r.book_id
+WHERE r.rank <= 3
+ORDER BY r.country ASC, r.rank ASC;
+```
+
+**Пояснення:**
+
+- **CTE `country_loans`:** з'єднує п'ять таблиць (`borrowing`, `copy`, `book`, `book_author`, `author`) і зводить кожну видачу до пар «країна автора - книга». Якщо в книги кілька авторів з різних країн, вона потрапляє в кожну з цих країн. `DISTINCT` потрібен, щоб співавтори з однієї країни не рахувалися двічі за одну видачу. Автори без вказаної країни (`country IS NULL`) пропускаються.
+- **CTE `book_counts`:** рахує кількість видач для кожної пари «країна - книга» через `GROUP BY` і `COUNT(*)`.
+- **CTE `ranked` і віконна функція:** `ROW_NUMBER() OVER (PARTITION BY country ORDER BY borrow_count DESC, book_id ASC)` нумерує книги всередині кожної країни від найпопулярнішої. Рівні значення впорядковуються за `book_id`, тому результат завжди однозначний і містить не більше трьох рядків на країну.
+- **Фінальний `SELECT`:** `WHERE rank <= 3` залишає топ-3 і підтягує назву та ISBN з таблиці `book`.
+- До підрахунку входять усі видачі, зокрема за книгами, які пізніше були архівовані (`deleted_at IS NOT NULL`), бо це історія читацької активності.
+- Варіант за роками: замість країни групуємо за `EXTRACT(YEAR FROM br.borrow_date)` без з'єднання з `author`, а `PARTITION BY` береться за роком. Реалізовано в `getTopBooksByYear`.
+
+**Приклад виводу** (демонстраційні дані):
+
+| country | rank | book_id | title        | isbn | borrow_count |
+|---------|------|---------|--------------|------|--------------|
+| США     | 1    | 3       | It           | I3   | 2            |
+| США     | 2    | 4       | Сяйво        | I4   | 1            |
+| Україна | 1    | 1       | Кобзар       | I1   | 3            |
+| Україна | 2    | 2       | Лісова пісня | I2   | 1            |
+| Україна | 3    | 5       | Архівна      | I5   | 1            |
